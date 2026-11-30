@@ -627,15 +627,27 @@ pub struct SortedRun {
     /// scan path) is a single refcount bump rather than a deep clone of every
     /// view's `Bytes` handles.
     sst_views: Arc<[SsTableView]>,
+    /// Total filter bytes of the run's SSTs, summed once here so that a point
+    /// lookup can weigh the run against its filter budget without a walk.
+    #[serde(skip)]
+    filter_len: u64,
 }
 
 impl SortedRun {
     /// Create a sorted run from an ordered collection of SSTable views.
     pub fn new(id: u32, sst_views: impl IntoIterator<Item = SsTableView>) -> Self {
+        let sst_views: Arc<[SsTableView]> = sst_views.into_iter().collect();
+        let filter_len = sst_views.iter().map(|view| view.sst.info.filter_len).sum();
         Self {
             id,
-            sst_views: sst_views.into_iter().collect(),
+            sst_views,
+            filter_len,
         }
+    }
+
+    /// Total filter bytes of the SSTs in this sorted run.
+    pub(crate) fn filter_len(&self) -> u64 {
+        self.filter_len
     }
 
     /// Return the ordered SSTable views in this sorted run.

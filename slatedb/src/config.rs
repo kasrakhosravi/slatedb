@@ -296,6 +296,17 @@ pub struct ReadOptions {
     ///
     /// Defaults to 1--serial fetching. Zero is also treated as 1.
     pub max_concurrent_sources: usize,
+    /// Most filter bytes a point lookup may read, newest sources first.
+    ///
+    /// A lookup weighs each L0 SST, and each sorted run whole, in the order it
+    /// reads them. The first source whose filters would take the total past
+    /// this budget, and every older source, is read without its filters: its
+    /// index and one data block. Size the budget to the filters the metadata
+    /// cache can keep. Sources past it would miss that cache, and a filter
+    /// miss fetches the whole filter, often far larger than one data block.
+    ///
+    /// Defaults to `None`: every source reads its filters.
+    pub filter_budget_bytes: Option<u64>,
     /// Optional context forwarded to custom filter policies; ignored by
     /// built-in filters. See [`FilterContext`].
     pub filter_context: Option<FilterContext>,
@@ -310,6 +321,7 @@ impl Default for ReadOptions {
             dirty: false,
             cache_blocks: true,
             max_concurrent_sources: 1,
+            filter_budget_bytes: None,
             filter_context: None,
             tracing_options: None,
         }
@@ -335,6 +347,13 @@ impl ReadOptions {
     pub fn with_cache_blocks(self, cache_blocks: bool) -> Self {
         Self {
             cache_blocks,
+            ..self
+        }
+    }
+
+    pub fn with_filter_budget_bytes(self, filter_budget_bytes: Option<u64>) -> Self {
+        Self {
+            filter_budget_bytes,
             ..self
         }
     }

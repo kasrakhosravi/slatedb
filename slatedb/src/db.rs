@@ -3558,6 +3558,7 @@ mod tests {
                                         dirty: false,
                                         cache_blocks: true,
                                         max_concurrent_sources: 1,
+                                        filter_budget_bytes: None,
                                         filter_context: None,
                                         tracing_options: None,
                                     }
