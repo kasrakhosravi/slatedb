@@ -351,6 +351,7 @@ impl TokioCompactionExecutorInner {
             order: IterationOrder::Ascending,
             prefix: None,
             filter_context: None,
+            read_filters: true,
             segment: Some(job_args.segment.clone()),
         };
 

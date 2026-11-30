@@ -170,6 +170,7 @@ impl Reader {
         sst_iter_options: &SstIteratorOptions,
         point_lookup_stats: Option<DbStats>,
         max_parallel: usize,
+        filter_budget_bytes: Option<u64>,
         max_seq: Option<u64>,
         read_trace: ReadTrace,
     ) -> Result<IteratorSources, SlateDBError> {
@@ -192,6 +193,7 @@ impl Reader {
             range: range.clone(),
             sst_iter_options: sst_iter_options.clone(),
             max_parallel,
+            filter_budget_bytes,
             point_lookup_stats,
             db_stats: self.db_stats.clone(),
             read_trace,
@@ -278,6 +280,7 @@ impl Reader {
                 &sst_iter_options,
                 Some(self.db_stats.clone()),
                 options.max_concurrent_sources,
+                options.filter_budget_bytes,
                 max_seq,
                 read_trace.clone(),
             )
@@ -351,6 +354,7 @@ impl Reader {
             order: options.order,
             prefix: ctx.prefix,
             filter_context: options.filter_context.clone(),
+            read_filters: true,
             // This is a shared template for every selected segment. The segment
             // iterator clones it and sets each segment's prefix before SST I/O.
             segment: None,
@@ -376,6 +380,7 @@ impl Reader {
                 &sst_iter_options,
                 None,
                 max_concurrent_sources,
+                None,
                 max_seq,
                 read_trace.clone(),
             )
@@ -449,6 +454,7 @@ impl Reader {
             order: options.order,
             prefix: Some(prefix),
             filter_context: options.filter_context.clone(),
+            read_filters: true,
             // Filled from the single selected segment below before SST I/O.
             segment: None,
         };
@@ -2473,6 +2479,66 @@ mod tests {
             ),
             Some(0)
         );
+
+        Ok(())
+    }
+
+    /// A point lookup reads filters newest source first while they fit its
+    /// budget. Every older source is read through its index and still answers.
+    #[tokio::test]
+    async fn should_skip_filters_of_sources_past_the_filter_budget() -> Result<(), SlateDBError> {
+        // Each source spans key1..key7, so its key range never prunes key3 or
+        // key4 before the filter check.
+        let entries = vec![
+            TestEntry::value(b"key1", b"value1", 30).with_location(LayerLocation::L0Sst(0)),
+            TestEntry::value(b"key7", b"value7", 31).with_location(LayerLocation::L0Sst(0)),
+            TestEntry::value(b"key1", b"value1", 20).with_location(LayerLocation::SortedRun(1)),
+            TestEntry::value(b"key7", b"value7", 21).with_location(LayerLocation::SortedRun(1)),
+            TestEntry::value(b"key1", b"value1", 10).with_location(LayerLocation::SortedRun(0)),
+            TestEntry::value(b"key3", b"value3", 11).with_location(LayerLocation::SortedRun(0)),
+            TestEntry::value(b"key7", b"value7", 12).with_location(LayerLocation::SortedRun(0)),
+        ];
+        let mut test_db_state = TestDbState::new().await;
+        let write_batch = populate_db_state(&mut test_db_state, entries).await?;
+        let l0_filters = test_db_state.core.tree.l0[0].sst.info.filter_len;
+        let sr1_filters = test_db_state.core.tree.compacted[0].filter_len();
+        let point_labels = &[(
+            crate::db_stats::FILTER_KIND_LABEL,
+            crate::db_stats::FILTER_KIND_POINT,
+        )];
+
+        // (budget, key, value, filters read): L0 and SR1 fit the first budget
+        // exactly, so only SR0 skips; one byte short of L0, every source skips.
+        for (budget, key, value, filters_read) in [
+            (l0_filters + sr1_filters, &b"key3"[..], Some(&b"value3"[..]), 2),
+            (l0_filters + sr1_filters, b"key4", None, 2),
+            (l0_filters - 1, b"key3", Some(b"value3"), 0),
+            (l0_filters - 1, b"key4", None, 0),
+        ] {
+            let recorder = Arc::new(DefaultMetricsRecorder::new());
+            let helper = MetricsRecorderHelper::new(recorder.clone(), MetricLevel::default());
+            let reader = build_reader(&test_db_state, DbStats::new(&helper), false).await;
+            let result = reader
+                .get_key_value_with_options(
+                    key,
+                    &ReadOptions::default()
+                        .with_dirty(true)
+                        .with_filter_budget_bytes(Some(budget)),
+                    &test_db_state,
+                    wb_point_iter(&write_batch, key),
+                    None,
+                )
+                .await?;
+            assert_eq!(result.map(|kv| kv.value), value.map(Bytes::from_static));
+            let count = |name| lookup_metric_with_labels(&recorder, name, point_labels);
+            assert_eq!(
+                count(crate::db_stats::SST_FILTER_NEGATIVE_COUNT)
+                    .zip(count(crate::db_stats::SST_FILTER_POSITIVE_COUNT))
+                    .map(|(negative, positive)| negative + positive),
+                Some(filters_read),
+                "budget {budget}, key {key:?}"
+            );
+        }
 
         Ok(())
     }

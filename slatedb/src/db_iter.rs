@@ -143,6 +143,9 @@ impl GetIterator {
     /// cannot stop the block fetches that those calls started, so the fetches
     /// continue to completion.
     ///
+    /// Sources past `ctx.filter_budget_bytes` skip their filters: each reads
+    /// its index and one data block instead.
+    ///
     /// `max_seq` is applied per leaf via `FilterIterator` so above-bound
     /// tombstones are dropped before the outer flat-walk encounters them
     /// and stops the search.
@@ -152,8 +155,9 @@ impl GetIterator {
         ctx: &SegmentScanContext,
         max_seq: Option<u64>,
     ) -> Result<Self, SlateDBError> {
-        let l0 = build_l0_point_iters(&tree.l0, ctx)?;
-        let sr = build_sr_point_iters(&key, &tree.compacted, ctx)?;
+        let mut filter_budget = ctx.filter_budget_bytes;
+        let l0 = build_l0_point_iters(&tree.l0, ctx, &mut filter_budget)?;
+        let sr = build_sr_point_iters(&key, &tree.compacted, ctx, &mut filter_budget)?;
         let iters = apply_filters(l0.into_iter().chain(sr), max_seq);
         Ok(Self::with_lookahead(key, iters, ctx.max_parallel))
     }

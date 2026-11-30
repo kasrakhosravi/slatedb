@@ -42,6 +42,9 @@ pub(crate) struct SegmentScanContext {
     /// Gets use `ReadOptions::max_concurrent_sources`. Single-key scans are
     /// point lookups too and use 1.
     pub(crate) max_parallel: usize,
+    /// Filter bytes a point lookup may read, newest sources first
+    /// (`ReadOptions::filter_budget_bytes`). Range scans ignore it.
+    pub(crate) filter_budget_bytes: Option<u64>,
     /// Stats for point-query SSTs (optional — propagated from
     /// `ReadOptions`).
     pub(crate) point_lookup_stats: Option<DbStats>,
@@ -334,18 +337,41 @@ pub(crate) fn build_segment_iter(
     }
 }
 
+/// Spends `remaining` filter bytes (`ReadOptions::filter_budget_bytes`) on a
+/// source with `filter_len` filter bytes. Returns whether the source reads its
+/// filters. The first source that does not fit empties the budget, so every
+/// older source skips its filters too. `None` is no budget: every source reads
+/// its filters.
+fn spend_filter_budget(remaining: &mut Option<u64>, filter_len: u64) -> bool {
+    let Some(left) = remaining else {
+        return true;
+    };
+    match left.checked_sub(filter_len) {
+        Some(rest) => {
+            *left = rest;
+            true
+        }
+        None => {
+            *left = 0;
+            false
+        }
+    }
+}
+
 pub(crate) fn build_l0_point_iters(
     l0: &VecDeque<SsTableView>,
     ctx: &SegmentScanContext,
+    filter_budget: &mut Option<u64>,
 ) -> Result<VecDeque<Box<dyn RowEntryIterator>>, SlateDBError> {
     let mut iters = VecDeque::new();
-    let options = ctx.sst_iter_options.clone();
     for sst in l0.iter().cloned() {
+        let mut options = ctx.sst_iter_options.clone();
+        options.read_filters = spend_filter_budget(filter_budget, sst.sst.info.filter_len);
         let iter = SstIterator::new_owned_with_stats(
             ctx.range.clone(),
             sst,
             ctx.table_store.clone(),
-            options.clone(),
+            options,
             Some(SstTracingContext::new(
                 SstTraceLevel::L0,
                 ctx.read_trace.clone(),
@@ -359,14 +385,19 @@ pub(crate) fn build_l0_point_iters(
     Ok(iters)
 }
 
+/// Sorted runs weigh against the filter budget whole, not by the one SST a
+/// lookup reads: lookups spread over every SST of a run, so the run's whole
+/// filter inventory is what a cache must hold for its filters to stay cached.
 pub(crate) fn build_sr_point_iters(
     key: &Bytes,
     compacted: &[SortedRun],
     ctx: &SegmentScanContext,
+    filter_budget: &mut Option<u64>,
 ) -> Result<VecDeque<Box<dyn RowEntryIterator>>, SlateDBError> {
     let mut iters = VecDeque::new();
-    let options = ctx.sst_iter_options.clone();
     for sr in compacted.iter() {
+        let mut options = ctx.sst_iter_options.clone();
+        options.read_filters = spend_filter_budget(filter_budget, sr.filter_len());
         for handle in sr.tables_covering_point_key(key.as_ref()) {
             let iter = SstIterator::new_owned_with_stats(
                 ctx.range.clone(),

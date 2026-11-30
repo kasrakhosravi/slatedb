@@ -49,6 +49,9 @@ pub(crate) struct SstIteratorOptions {
     pub(crate) order: IterationOrder,
     pub(crate) prefix: Option<Bytes>,
     pub(crate) filter_context: Option<FilterContext>,
+    /// Whether the iterator checks the SST's filters before its index. A point
+    /// lookup past its filter budget clears it (`ReadOptions::filter_budget_bytes`).
+    pub(crate) read_filters: bool,
     pub(crate) segment: Option<Bytes>,
 }
 
@@ -63,6 +66,7 @@ impl Default for SstIteratorOptions {
             order: IterationOrder::Ascending,
             prefix: None,
             filter_context: None,
+            read_filters: true,
             segment: None,
         }
     }
@@ -990,6 +994,11 @@ pub(crate) struct SstIterator<'a> {
 
 impl<'a> SstIterator<'a> {
     fn from_internal(internal: InternalSstIterator<'a>, db_stats: Option<DbStats>) -> Self {
+        if !internal.options.read_filters {
+            return Self {
+                delegate: SstIteratorDelegate::Direct(internal),
+            };
+        }
         let point_key = internal.view().point_key().map(Bytes::copy_from_slice);
         let prefix = internal.options.prefix.clone();
         let range = internal.view().bounds();
@@ -2329,6 +2338,7 @@ mod tests {
                 order: IterationOrder::Ascending,
                 prefix: None,
                 filter_context: None,
+                read_filters: true,
                 segment: Some(Bytes::new()),
             },
         )
@@ -2349,6 +2359,7 @@ mod tests {
                 order: IterationOrder::Ascending,
                 prefix: None,
                 filter_context: None,
+                read_filters: true,
                 segment: Some(Bytes::new()),
             },
         )
@@ -2984,6 +2995,7 @@ mod tests {
             order,
             prefix: None,
             filter_context: None,
+            read_filters: true,
             segment: Some(Bytes::new()),
         };
         let mut iter = SstIterator::new_owned_initialized(
@@ -3290,6 +3302,7 @@ mod tests {
                 order: IterationOrder::Ascending,
                 prefix: None,
                 filter_context: None,
+                read_filters: true,
                 segment: Some(Bytes::new()),
             },
         )
